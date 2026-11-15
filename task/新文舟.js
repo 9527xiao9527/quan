@@ -7,6 +7,9 @@
 # FAST_MODE = 1：极速传
 # FAST_MODE = 0：正常传，每10秒上报一次
 #
+# 20261115 对齐 py 流程：补齐 claimRedPacket 领取红包；
+# 所有响应统一捕获待确认 packageInfo，不写缓存，直接用 $notify 发送凭证
+#
 */
 
 const FAST_MODE = 1;              // 1=极速传，0=正常传
@@ -29,12 +32,148 @@ let SALES_USER_ID = "";
 
 let SUMMARY = [];
 
+// ==================== 红包凭证（对齐 py：不落盘，改为通知发送）====================
+// py 的 _capture_redpacket 会把待确认 packageInfo 写入 redpacket_packages.json 缓存；
+// QX 无共享卷，这里捕获后直接 $notify 推送，不写任何文件/缓存。
+// 记录字段与 py 落盘一致：name/courseName/amount(分)/mchId/appId/packageInfo/time
+// 注意：redPacketAmount 单位已是「分」，不要再乘 100；appId 用接口返回的 ww... 原值
+const ACCOUNT_NAME = "xinwenzhou";   // 账号标识（xinwenzhou 读取格式不变，本身无 name 字段）
+const RP_PENDING_STATUS = ["WAIT_USER_CONFIRM", "TRANSFERING", "FAIL"];
+const CTX = { name: ACCOUNT_NAME, courseName: "" };   // 当前账号上下文（串行执行）
+const CAPTURED = [];                  // 本次运行已发送的凭证（内存去重，不持久化）
+const CAPTURED_KEYS = new Set();
+
 // ==================== 日志 ====================
 
 function log(msg) {
     const text = "[" + new Date().toLocaleTimeString() + "] " + msg;
     SUMMARY.push(text);
     console.log(text);
+}
+
+// ==================== 红包凭证捕获 / 通知（替代 py 的落盘缓存）====================
+// 对齐 py：_find_pkg_node / _find_key / _capture_redpacket / _save_redpacket
+// 差异：py 写 redpacket_packages.json（缓存），QX 直接 $notify 发送，不写任何文件
+
+function findPkgNode(obj, depth) {
+    // 递归找含非空 packageInfo 的节点（响应形如 {"code":200,"data":{...}}）
+    depth = depth || 0;
+    if (depth > 8 || !obj || typeof obj !== "object") return null;
+    if (Array.isArray(obj)) {
+        for (let i = 0; i < obj.length; i++) {
+            const r = findPkgNode(obj[i], depth + 1);
+            if (r) return r;
+        }
+        return null;
+    }
+    if (obj.packageInfo) return obj;
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length; i++) {
+        const r = findPkgNode(obj[keys[i]], depth + 1);
+        if (r) return r;
+    }
+    return null;
+}
+
+function findKey(obj, key, depth) {
+    // 从响应里尽力补课程名
+    depth = depth || 0;
+    if (depth > 8 || !obj || typeof obj !== "object") return "";
+    if (Array.isArray(obj)) {
+        for (let i = 0; i < obj.length; i++) {
+            const r = findKey(obj[i], key, depth + 1);
+            if (r) return r;
+        }
+        return "";
+    }
+    if (obj[key]) return String(obj[key]);
+    const keys = Object.keys(obj);
+    for (let i = 0; i < keys.length; i++) {
+        const r = findKey(obj[keys[i]], key, depth + 1);
+        if (r) return r;
+    }
+    return "";
+}
+
+function nowText() {
+    const d = new Date();
+    function p(n) { return n < 10 ? "0" + n : String(n); }
+    return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) +
+           " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+}
+
+function notifyRedpacket(record, status) {
+    // 不写缓存：直接把待确认凭证通过 QX 通知发送出去（字段与 py 落盘记录一致）
+    const amountYuan = (record.amount / 100).toFixed(2);
+    const body = [
+        "账号：" + record.name,
+        "课程：" + (record.courseName || "-"),
+        "金额：" + record.amount + " 分（¥" + amountYuan + "，单位已是分，未乘 100）",
+        "状态：" + (status || "-"),
+        "mchId：" + (record.mchId || "-"),
+        "appId：" + (record.appId || "-"),
+        "时间：" + record.time,
+        "packageInfo：" + record.packageInfo,
+        "",
+        "JSON（可直接喂自动收款服务）：",
+        JSON.stringify(record)
+    ].join("\n");
+
+    $notify(
+        "yywhkj 红包凭证（待确认）",
+        record.name + " | " + record.amount + "分 | ¥" + amountYuan,
+        body
+    );
+
+    log("💾 红包凭证已通知发送：" + record.amount + "分 | " +
+        (record.courseName || "-") + " | packageInfo 见通知正文");
+}
+
+function captureRedpacket(data) {
+    // 所有业务响应的统一钩子：出现待确认 packageInfo 即通知发送，不改变任何返回值
+    if (!data || typeof data !== "object" || data.code !== 200) return;
+
+    const node = findPkgNode(data);
+    if (!node) return;
+
+    const pkg = String(node.packageInfo || "");
+    if (!pkg) return;
+
+    const st = node.redPacketStatus;
+    if (st && RP_PENDING_STATUS.indexOf(st) === -1) {
+        // 已到账/已领取：不发送，避免重复提取
+        return;
+    }
+
+    let amountFen = 0;
+    try {
+        amountFen = parseInt(parseFloat(node.redPacketAmount || 0), 10) || 0;
+    } catch (e) {
+        amountFen = 0;
+    }
+
+    const name = CTX.name || ACCOUNT_NAME;
+    const course = CTX.courseName || findKey(data, "courseName");
+    const dedupKey = name + "|" + pkg;
+    if (CAPTURED_KEYS.has(dedupKey)) {
+        log("💾 红包凭证已通知过，跳过重复发送");
+        return;
+    }
+
+    // 字段与 py 的 _save_redpacket 完全一致，方便下游原样消费
+    const record = {
+        name: name,
+        courseName: course,
+        amount: amountFen,
+        mchId: node.mchId || "",
+        appId: node.appId || "",
+        packageInfo: pkg,
+        time: nowText()
+    };
+
+    CAPTURED_KEYS.add(dedupKey);
+    CAPTURED.push(record);
+    notifyRedpacket(record, st || "");
 }
 
 // ==================== MD5 (纯 JS，兼容 QX task 环境) ====================
@@ -370,7 +509,9 @@ function request(api, params = {}, retry = 2) {
                 response => {
 
                     try {
-                        resolve(JSON.parse(response.body));
+                        const parsed = JSON.parse(response.body);
+                        captureRedpacket(parsed);   // 统一捕获待确认红包凭证，不改变任何返回值
+                        resolve(parsed);
                     } catch (e) {
 
                         if (remaining > 0) {
@@ -477,6 +618,14 @@ function submitQuiz(scheduleCourseId, indexes) {
     return request("courseLearning/submitQuiz", {
         scheduleCourseId: scheduleCourseId,
         answerIds: indexes.sort((a, b) => a - b).join(",")
+    });
+}
+
+// ==================== 领取红包（对齐 py 步骤 4）====================
+
+function claimRedPacket(scheduleCourseId) {
+    return request("courseLearning/claimRedPacket", {
+        scheduleCourseId: scheduleCourseId
     });
 }
 
@@ -777,6 +926,9 @@ async function main() {
 
     const data = course.data;
 
+    // 账号上下文：课程名用于红包凭证（对齐 py 的 _CTX["courseName"]）
+    CTX.courseName = String(data.courseName || "");
+
     const scheduleCourseId =
         data.scheduleCourseId;
 
@@ -1074,23 +1226,93 @@ async function main() {
     }
 
     // ==========================
+    // 领取红包（对齐 py 步骤 4）
+    // ==========================
+
+    const red = await claimRedPacket(
+        scheduleCourseId
+    );
+
+    if (red.code === 200) {
+
+        const amount =
+            (
+                red.data &&
+                red.data.redPacketAmount
+            ) || 0;
+
+        log(
+            "🎉 红包领取成功 | 金额：" +
+            amount +
+            " 分"
+        );
+
+    } else {
+
+        log(
+            "❌ 红包领取失败：code=" +
+            red.code +
+            " msg=" +
+            (red.msg || "")
+        );
+
+        if (red.code === 140011) {
+
+            log(
+                "ℹ️ 今日无课程（140011），该 scheduleId 今天没有排课"
+            );
+
+        } else if (
+            [20001, 20002, 20003]
+                .indexOf(red.code) !== -1
+        ) {
+
+            log(
+                "❌ 登录失效（code=" +
+                red.code +
+                "），accessToken 已过期，需重新授权换取新 token"
+            );
+        }
+    }
+
+    // ==========================
     // 结束
     // ==========================
 
     log(
-        "任务完成"
+        "任务完成 | 本次通知发送红包凭证 " +
+        CAPTURED.length +
+        " 条（未写任何缓存）"
     );
 
-    log(
-        "本版本已完全移除领红包操作"
-    );
+    // 汇总通知里再附一份凭证 JSON，防止多条 $notify 被系统合并时丢内容
+    let summaryBody = SUMMARY.join("\n");
+
+    if (CAPTURED.length) {
+
+        summaryBody +=
+            "\n\n===== 红包凭证（未写缓存，已通过通知发送）=====";
+
+        CAPTURED.forEach(function (r, i) {
+            summaryBody +=
+                "\n[" +
+                (i + 1) +
+                "] " +
+                JSON.stringify(r);
+        });
+    }
 
     $notify(
         "yywhkj 课程任务",
-        FAST_MODE === 1
-            ? "极速传"
-            : "正常传",
-        SUMMARY.join("\n")
+        (
+            FAST_MODE === 1
+                ? "极速传"
+                : "正常传"
+        ) +
+        " | 红包凭证 " +
+        CAPTURED.length +
+        " 条",
+        summaryBody
     );
 }
 
